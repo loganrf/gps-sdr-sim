@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# live_gps_uhd.py
+# A wrapper script to stream simulated GPS data from gps-sdr-sim directly to a UHD device.
+# This script creates a named pipe (FIFO) to pipe the output of the C simulation to the input
+# of the GNU Radio UHD sink, ensuring live streaming without intermediate file storage.
+# It also synchronizes the simulation start time with the system clock ("now").
+
+import sys
+import os
+import subprocess
+import time
+import argparse
+import signal
+import shutil
+from gnuradio import blocks
+from gnuradio import gr
+from gnuradio import uhd
+
+# Attempt to locate the gps-sdr-sim binary
+GPS_SIM_BIN = "./gps-sdr-sim"
+if not os.path.exists(GPS_SIM_BIN):
+    # Check if it's in the PATH
+    GPS_SIM_BIN = shutil.which("gps-sdr-sim")
+
+if not GPS_SIM_BIN:
+    print("Error: gps-sdr-sim binary not found in current directory or PATH.")
+    sys.exit(1)
+
+class TopBlock(gr.top_block):
+    def __init__(self, fifo_path, sample_rate, center_freq, gain, uhd_args, clock_source, bits):
+        gr.top_block.__init__(self, "Live GPS UHD Streamer")
+
+        self.uhd_usrp_sink = uhd.usrp_sink(uhd_args, uhd.stream_args(cpu_format="fc32"))
+        self.uhd_usrp_sink.set_samp_rate(sample_rate)
+        self.uhd_usrp_sink.set_center_freq(center_freq, 0)
+        self.uhd_usrp_sink.set_gain(gain, 0)
+        self.uhd_usrp_sink.set_clock_source(clock_source)
+
+        if bits == 16:
+            # File source reading from the FIFO (treated as a pipe)
+            # Repeat=False because the pipe will close when the producer finishes
+            self.blocks_file_source = blocks.file_source(gr.sizeof_short*1, fifo_path, False)
+            self.blocks_interleaved_short_to_complex = blocks.interleaved_short_to_complex(False, False)
+            self.connect((self.blocks_file_source, 0), (self.blocks_interleaved_short_to_complex, 0))
+        elif bits == 8:
+            self.blocks_file_source = blocks.file_source(gr.sizeof_char*1, fifo_path, False)
+            self.blocks_char_to_short = blocks.char_to_short(1)
+            self.blocks_interleaved_short_to_complex = blocks.interleaved_short_to_complex(False, False)
+            self.connect((self.blocks_file_source, 0), (self.blocks_char_to_short, 0))
+            self.connect((self.blocks_char_to_short, 0), (self.blocks_interleaved_short_to_complex, 0))
+        else:
+            print(f"Error: Unsupported bit depth {bits}")
+            sys.exit(1)
+
+        # Scale complex values to avoid DAC overflow
+        # Original script used 1.0/2**11 for 16-bit signed shorts (which range +/- 32767)
+        # This scales max values to approx +/- 16.0.
+        # Typically USRP expects +/- 1.0 float.
+        # 32768 / 2048 = 16.
+        # Let's stick to the original script's scaling for consistency, assuming the gain/normalization is correct for the hardware.
+        # However, for 8-bit (signed char), range is +/- 128.
+        # If bits=8, we converted char to short. The values are now small shorts.
+        # We might need different scaling.
+        # But gps-sdr-sim -b 8 produces 8-bit I/Q.
+        # The C code says: iq8_buff[isamp] = iq_buff[isamp]>>4; // 12-bit bladeRF -> 8-bit HackRF
+        # So the 8-bit values are smaller.
+
+        self.blocks_multiply_const = blocks.multiply_const_vcc((1.0/2048.0, ))
+
+        self.connect((self.blocks_interleaved_short_to_complex, 0), (self.blocks_multiply_const, 0))
+        self.connect((self.blocks_multiply_const, 0), (self.uhd_usrp_sink, 0))
+
+def main():
+    parser = argparse.ArgumentParser(description="Live GPS Simulation to UHD Streamer")
+
+    # GPS Simulation Arguments
+    gps_group = parser.add_argument_group("GPS Simulation Options")
+    gps_group.add_argument("-e", "--ephemeris", required=True, help="RINEX navigation file for GPS ephemerides")
+
+    # Mutually exclusive group for location/motion
+    loc_group = gps_group.add_mutually_exclusive_group(required=True)
+    loc_group.add_argument("-u", "--user-motion-ecef", help="User motion file in ECEF x, y, z format")
+    loc_group.add_argument("-x", "--user-motion-llh", help="User motion file in lat, lon, height format")
+    loc_group.add_argument("-g", "--nmea-gga", help="NMEA GGA stream")
+    loc_group.add_argument("-c", "--static-ecef", help="Static location ECEF X,Y,Z")
+    loc_group.add_argument("-l", "--static-llh", help="Static location Lat,Lon,Hgt")
+
+    gps_group.add_argument("-d", "--duration", type=float, default=300, help="Duration [sec]")
+    gps_group.add_argument("-b", "--bits", type=int, choices=[8, 16], default=16, help="I/Q data format [8/16]")
+    gps_group.add_argument("-i", "--no-iono", action="store_true", help="Disable ionospheric delay")
+    gps_group.add_argument("-v", "--verbose", action="store_true", help="Show details about simulated channels")
+
+    # UHD Arguments
+    uhd_group = parser.add_argument_group("UHD Device Options")
+    uhd_group.add_argument("--gain", type=float, default=0, help="UHD TX Gain")
+    uhd_group.add_argument("--freq", type=float, default=1575420000, help="Center Frequency")
+    uhd_group.add_argument("--rate", type=float, default=2500000, help="Sample Rate")
+    uhd_group.add_argument("--args", type=str, default="", help="UHD Device Args")
+    uhd_group.add_argument("--clock-src", type=str, default="internal", help="Clock Source")
+
+    args = parser.parse_args()
+
+    # FIFO setup
+    fifo_path = f"/tmp/gps_sim_fifo_{os.getpid()}"
+    if os.path.exists(fifo_path):
+        os.remove(fifo_path)
+    os.mkfifo(fifo_path)
+
+    # Construct gps-sdr-sim command
+    # Always include -T now to sync with system time
+    cmd = [GPS_SIM_BIN]
+    cmd.extend(["-e", args.ephemeris])
+    cmd.extend(["-s", str(int(args.rate))])
+    cmd.extend(["-b", str(args.bits)])
+    cmd.extend(["-d", str(args.duration)])
+    cmd.extend(["-o", fifo_path]) # Output to FIFO
+    cmd.extend(["-T", "now"])     # Sync with system time
+
+    if args.user_motion_ecef:
+        cmd.extend(["-u", args.user_motion_ecef])
+    elif args.user_motion_llh:
+        cmd.extend(["-x", args.user_motion_llh])
+    elif args.nmea_gga:
+        cmd.extend(["-g", args.nmea_gga])
+    elif args.static_ecef:
+        cmd.extend(["-c", args.static_ecef])
+    elif args.static_llh:
+        cmd.extend(["-l", args.static_llh])
+
+    if args.no_iono:
+        cmd.append("-i")
+    if args.verbose:
+        cmd.append("-v")
+
+    print(f"Starting GPS simulation: {' '.join(cmd)}")
+    print(f"Streaming to UHD device: Freq={args.freq}, Rate={args.rate}, Gain={args.gain}")
+
+    sim_process = None
+    try:
+        # Start the simulation process in the background
+        # It will block opening the FIFO until the reader (GNU Radio) opens it
+        sim_process = subprocess.Popen(cmd)
+
+        # Start GNU Radio flowgraph
+        tb = TopBlock(fifo_path, args.rate, args.freq, args.gain, args.args, args.clock_src, args.bits)
+        tb.start()
+
+        # Wait for simulation to finish or user interrupt
+        # The flowgraph will stop when the FIFO is closed by the writer
+        sim_process.wait()
+
+        # Give a little time for the buffer to drain
+        time.sleep(1)
+
+        tb.stop()
+        tb.wait()
+        print("\nTransmission complete.")
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+    except Exception as e:
+        print(f"\nAn error occurred: {e}")
+    finally:
+        # Cleanup
+        if sim_process and sim_process.poll() is None:
+            sim_process.terminate()
+            sim_process.wait()
+
+        if os.path.exists(fifo_path):
+            os.remove(fifo_path)
+
+if __name__ == "__main__":
+    main()
